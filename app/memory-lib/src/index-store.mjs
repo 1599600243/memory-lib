@@ -311,18 +311,32 @@ export function createIndexStore({ dataRoot, ollama = {}, fetchImpl = globalThis
     if (cached && Date.now() - cached.at < 30000) return cached.value;
     const scanned = await scanFiles();
     const current = withDb((db) => {
-      const files = db.prepare("SELECT path,sha256 FROM files WHERE status='active'").all();
+      const files = db.prepare("SELECT path,sha256,size_bytes,mtime FROM files WHERE status='active'").all();
       const emb = db.prepare("SELECT COUNT(*) AS n,MAX(indexed_at) AS last FROM embeddings WHERE vector_status='active'").get();
       const raw = db.prepare("SELECT COUNT(*) AS n FROM files WHERE status='active' AND path LIKE 'evidence/conversations/%'").get();
       const failed = db.prepare("SELECT COUNT(*) AS n FROM embeddings WHERE vector_status='failed'").get();
-      return { indexedFiles: files.length, indexed: new Map(files.map((row) => [row.path, row.sha256])), activeEmbeddings: Number(emb?.n ?? 0), rawIndexedFiles: Number(raw?.n ?? 0), lastIndexedAt: emb?.last ?? null, failed: Number(failed?.n ?? 0) };
+      return { indexedFiles: files.length, indexed: new Map(files.map((row) => [row.path, { sha256: row.sha256, size: row.size_bytes, mtime: row.mtime }])), activeEmbeddings: Number(emb?.n ?? 0), rawIndexedFiles: Number(raw?.n ?? 0), lastIndexedAt: emb?.last ?? null, failed: Number(failed?.n ?? 0) };
     }) ?? { indexedFiles: 0, indexed: new Map(), activeEmbeddings: 0, rawIndexedFiles: 0, lastIndexedAt: null, failed: 0 };
+    // 2026-12-30：原来每个文件都 readFile+sha256（23k 文件 → 8-28s）。
+    // 现在先比 size+mtime：都没变就不读；删除判断也从 O(n²) 改成 Set。
     let pendingChanges = 0;
-    for (const entry of scanned) {
-      const digest = sha(await fs.readFile(entry.path, "utf8"));
-      if (current.indexed.get(entry.rel) !== digest) pendingChanges += 1;
+    const seen = new Set(scanned.map((entry) => entry.rel));
+    pendingChanges += scanned.reduce((n, entry) => n + (current.indexed.has(entry.rel) ? 0 : 1), 0);
+    // 并发 stat（每个都 await 串行要 2-4s）；size+mtime 没变就不读文件。
+    const candidates = scanned.filter((entry) => current.indexed.has(entry.rel));
+    for (let i = 0; i < candidates.length; i += 128) {
+      const chunk = candidates.slice(i, i + 128);
+      const stats = await Promise.all(chunk.map((entry) => fs.stat(entry.path).catch(() => null)));
+      for (let j = 0; j < chunk.length; j++) {
+        const entry = chunk[j];
+        const row = current.indexed.get(entry.rel);
+        const st = stats[j];
+        if (st && row.size !== undefined && row.size === st.size && row.mtime !== undefined && Math.abs(Number(row.mtime) - st.mtimeMs) < 1) continue;
+        const digest = sha(await fs.readFile(entry.path, "utf8"));
+        if (row.sha256 !== digest) pendingChanges += 1;
+      }
     }
-    pendingChanges += [...current.indexed.keys()].filter((filePath) => !scanned.some((entry) => entry.rel === filePath)).length;
+    pendingChanges += [...current.indexed.keys()].filter((filePath) => !seen.has(filePath)).length;
     const { indexed, ...summary } = current;
     const value = { ...summary, libraryFiles: scanned.length, pendingChanges, skippedSensitive: lastIndexResult?.skippedSensitive ?? 0, skippedSensitivePaths: lastIndexResult?.skippedSensitivePaths ?? [], lastIndexMs: lastIndexResult?.ms ?? null, path: dbPath };
     STATS_CACHE.set(dataRoot, { at: Date.now(), value });
