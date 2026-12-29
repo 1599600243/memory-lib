@@ -5,6 +5,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { walkFiles, readTextFile, parseFrontmatter } from "./read-only-core.mjs";
+import { expandQuery, loadAliases } from "./alias-expand.mjs";
 import { parseFrontmatterTyped, parseSections, unquote } from "./frontmatter-util.mjs";
 import { containsSensitiveText, redactSensitiveText } from "./extraction-quality.mjs";
 import { createRoleMemory } from "./role-memory.mjs";
@@ -384,13 +385,16 @@ export function createRecall({ dataRoot, workspaceRoot } = {}) {
   }
 
   async function recallBrief({ project = null, days = 7, limit_chars = 2000, agent_id = null, role_id = null, format = "markdown", principal = null, query = null, memories = MEMORY_TOP_DEFAULT, memory_limit_chars = MEMORY_BUDGET_CHARS, memory_only = false, tags = null, include_episodes = false } = {}) {
+    // 别名 + 短名容错：只在已知项目名集合内扩展（GLPL → GLPI）。
+    const expansion = expandQuery(query, loadAliases(dataRoot));
+    const effectiveQuery = expansion.query;
     const [state, plans, tool, ep, experience, memoryBlock] = await Promise.all([
       projectStates(project, principal),
       activePlans(principal),
       tools(principal),
       recentEpisodes(days),
       myExperience(agent_id, role_id, principal),
-      recentMemories({ query, principal, days, max: memories, budgetChars: memory_limit_chars, filterTags: Array.isArray(tags) && tags.length ? tags.map(String) : null, excludeTags: include_episodes ? null : EPISODE_EXCLUDE_TAGS }),
+      recentMemories({ query: effectiveQuery, principal, days, max: memories, budgetChars: memory_limit_chars, filterTags: Array.isArray(tags) && tags.length ? tags.map(String) : null, excludeTags: include_episodes ? null : EPISODE_EXCLUDE_TAGS }),
     ]);
     const episodes = ep.text;
     // 未决与风险：项目阻塞 + 计划卡点 + 经历未决项
@@ -428,6 +432,7 @@ export function createRecall({ dataRoot, workspaceRoot } = {}) {
         days: Number(days) || 7,
         format: isPrompt ? "prompt" : "markdown",
         query: typeof query === "string" && query.trim() ? query.trim() : null,
+        query_expansion: { added: expansion.added, why: expansion.why },
         included: memoryBlock.included,
         dropped: memoryBlock.dropped,
         count_unit: memoryBlock.count_unit ?? null,
@@ -454,6 +459,7 @@ export function createRecall({ dataRoot, workspaceRoot } = {}) {
       days: Number(days) || 7,
       format: isPrompt ? "prompt" : "markdown",
       query: typeof query === "string" && query.trim() ? query.trim() : null,
+        query_expansion: { added: expansion.added, why: expansion.why },
       included: memoryBlock.included,
       dropped: memoryBlock.dropped,
       count_unit: memoryBlock.count_unit ?? null,
